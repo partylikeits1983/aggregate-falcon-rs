@@ -212,6 +212,33 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    /// Read an element count. Every element, or the data that follows it, takes
+    /// at least one bit, so a count above the remaining bits is malformed.
+    /// Checked before anything is allocated.
+    fn read_count(&mut self) -> Result<usize, WireError> {
+        let count = self.read_len()?;
+        self.check_count(count)
+    }
+
+    /// Read a dimension `r` and check its `r * (r + 1) / 2` upper triangle.
+    fn read_triangle_dim(&mut self) -> Result<usize, WireError> {
+        let r = self.read_count()? as u64;
+        let flat = r
+            .checked_mul(r + 1)
+            .ok_or(WireError::BadShape("triangle size overflow"))?
+            / 2;
+        self.check_count(flat)?;
+        Ok(r as usize)
+    }
+
+    fn check_count(&self, count: u64) -> Result<usize, WireError> {
+        let remaining = (self.buf.len() - self.byte_pos) as u64 * 8 - self.bit_pos as u64;
+        if count > remaining {
+            return Err(WireError::BadShape("count exceeds remaining data"));
+        }
+        Ok(count as usize)
+    }
+
     fn read_gr(&mut self, k: u32) -> Result<u64, WireError> {
         let mut q: u64 = 0;
         loop {
@@ -480,24 +507,24 @@ fn read_iter(
     sigh: f64,
     p_sigma: f64,
 ) -> Result<IterationProofV2, WireError> {
-    let u1_len = r.read_len()? as usize;
+    let u1_len = r.read_count()?;
     let mut u1 = Vec::with_capacity(u1_len);
     for _ in 0..u1_len {
         u1.push(read_ring_elem_packed(r, q_bitlen)?);
     }
     let k_p = gr_k_for_sigma(p_sigma);
-    let p_len = r.read_len()? as usize;
+    let p_len = r.read_count()?;
     let mut p = Vec::with_capacity(p_len);
     for _ in 0..p_len {
         let zig = r.read_gr(k_p)?;
         p.push(zigzag_decode(zig) as i128);
     }
-    let b_len = r.read_len()? as usize;
+    let b_len = r.read_count()?;
     let mut b_double_prime = Vec::with_capacity(b_len);
     for _ in 0..b_len {
         b_double_prime.push(read_ring_elem_packed(r, q_bitlen)?);
     }
-    let u2_len = r.read_len()? as usize;
+    let u2_len = r.read_count()?;
     let mut u2 = Vec::with_capacity(u2_len);
     for _ in 0..u2_len {
         u2.push(read_ring_elem_packed(r, q_bitlen)?);
@@ -507,12 +534,12 @@ fn read_iter(
         let k_z = gr_k_for_sigma(sigz);
         let k_g = gr_k_for_sigma(sigh);
 
-        let z0_len = r.read_len()? as usize;
+        let z0_len = r.read_count()?;
         let z0 = read_gauss_vec(r, z0_len, q, k_z)?;
-        let z1_len = r.read_len()? as usize;
+        let z1_len = r.read_count()?;
         let z1 = read_gauss_vec(r, z1_len, q, k_z)?;
-        let rv = r.read_len()? as usize;
-        let kappa = r.read_len()? as usize;
+        let rv = r.read_count()?;
+        let kappa = r.read_count()?;
         let mut v = Vec::with_capacity(rv);
         for _ in 0..rv {
             let mut row = Vec::with_capacity(kappa);
@@ -521,7 +548,7 @@ fn read_iter(
             }
             v.push(row);
         }
-        let r_g = r.read_len()? as usize;
+        let r_g = r.read_triangle_dim()?;
         let g_flat_len = (r_g * (r_g + 1)) / 2;
         let g_flat = read_gauss_vec(r, g_flat_len, q, k_g)?;
         let mut g = vec![vec![RingElem::zero(); r_g]; r_g];
@@ -532,7 +559,7 @@ fn read_iter(
                 idx += 1;
             }
         }
-        let r_h = r.read_len()? as usize;
+        let r_h = r.read_triangle_dim()?;
         let mut h = vec![vec![RingElem::zero(); r_h]; r_h];
         for i in 0..r_h {
             for j in i..r_h {
@@ -793,6 +820,23 @@ mod tests {
             let u = encode_signed_modq(x, q);
             assert!(u < q);
             assert_eq!(decode_signed_modq(u, q), x);
+        }
+    }
+
+    #[test]
+    fn oversized_length_is_rejected() {
+        // Length prefix: 63 bits, all set.
+        let mut r = BitReader::new(&[0xFF; 16]);
+        assert!(read_iter(&mut r, 1 << 40, 40, 100.0, 100.0, 100.0).is_err());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn read_iter_survives_arbitrary_bytes(
+            bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512)
+        ) {
+            let mut r = BitReader::new(&bytes);
+            let _ = read_iter(&mut r, 1 << 40, 40, 100.0, 100.0, 100.0);
         }
     }
 }
